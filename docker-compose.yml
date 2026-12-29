@@ -25,22 +25,6 @@ services:
     networks:
       - home-mind
 
-  # Home Mind App - PWA frontend (optional; source lives in a separate repo)
-  # Enabled only when the `app` profile is active, e.g. COMPOSE_PROFILES=app
-  app:
-    profiles: ["app"]
-    build:
-      context: ../home-mind-app
-      args:
-        VITE_DEFAULT_SERVER_URL: ${VITE_DEFAULT_SERVER_URL:-}
-        VITE_DEFAULT_API_TOKEN: ${VITE_DEFAULT_API_TOKEN:-}
-    container_name: home-mind-app
-    restart: unless-stopped
-    ports:
-      - "${APP_PORT:-4174}:80"
-    networks:
-      - home-mind
-
   # Home Mind Server - API server
   server:
     build:
@@ -56,32 +40,35 @@ services:
       - LLM_MODEL=${LLM_MODEL:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - REASONING_EFFORT=${REASONING_EFFORT:-}
+      - ACTION_DONE_REPLY=${ACTION_DONE_REPLY:-}
       - OPENAI_BASE_URL=${OPENAI_BASE_URL:-}
+      - OPENAI_RESPONSE_FORMAT=${OPENAI_RESPONSE_FORMAT:-}
+      - OPENAI_MAX_TOKENS=${OPENAI_MAX_TOKENS:-}
+      - MAX_OUTPUT_TOKENS=${MAX_OUTPUT_TOKENS:-}
       - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-}
       - HA_URL=${HA_URL}
       - HA_TOKEN=${HA_TOKEN}
       - HA_SKIP_TLS_VERIFY=${HA_SKIP_TLS_VERIFY:-false}
       - SHODH_URL=http://shodh:3030
       - SHODH_API_KEY=${SHODH_API_KEY}
-      - MEMORY_TOKEN_LIMIT=${MEMORY_TOKEN_LIMIT:-1500}
+      - SHODH_DEDICATED=${SHODH_DEDICATED:-false}
+      - MEMORY_TOKEN_LIMIT=${MEMORY_TOKEN_LIMIT:-3000}
+      - MEMORY_CLEANUP_INTERVAL_HOURS=${MEMORY_CLEANUP_INTERVAL_HOURS:-}
       - CONVERSATION_STORAGE=${CONVERSATION_STORAGE:-memory}
       - CONVERSATION_DB_PATH=/data/conversations.db
       - CUSTOM_PROMPT=${CUSTOM_PROMPT:-}
       - DEVICE_OVERRIDES=${DEVICE_OVERRIDES:-}
-      - CORS_ORIGINS=${CORS_ORIGINS:-}
+      - LAYOUT_FROM_EXPOSED=${LAYOUT_FROM_EXPOSED:-}
+      - LAYOUT_DOMAINS=${LAYOUT_DOMAINS:-}
+      - TOOLS_FROM_EXPOSED=${TOOLS_FROM_EXPOSED:-}
       - API_TOKEN=${API_TOKEN:-}
-      - STT_PROVIDER=${STT_PROVIDER:-none}
-      - STT_API_KEY=${STT_API_KEY:-}
-      - STT_BASE_URL=${STT_BASE_URL:-}
-      - STT_MODEL=${STT_MODEL:-}
-      - TTS_PROVIDER=${TTS_PROVIDER:-none}
-      - TTS_API_KEY=${TTS_API_KEY:-}
-      - TTS_BASE_URL=${TTS_BASE_URL:-}
-      - TTS_MODEL=${TTS_MODEL:-tts-1}
-      - TTS_VOICE=${TTS_VOICE:-alloy}
+      - API_TOKEN_AUTO=${API_TOKEN_AUTO:-}
+      - API_TOKEN_STATE_PATH=/state/.api_token_confirmed
       - TZ=${TZ:-Europe/Prague}
     volumes:
       - conversation_data:/data
+      - server_state:/state
     depends_on:
       shodh:
         condition: service_healthy
@@ -98,6 +85,8 @@ volumes:
   shodh_data:
     driver: local
   conversation_data:
+    driver: local
+  server_state:
     driver: local
 
 networks:

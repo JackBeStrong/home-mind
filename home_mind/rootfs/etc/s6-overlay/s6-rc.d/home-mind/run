@@ -1,0 +1,151 @@
+#!/usr/bin/with-contenv bashio
+# ==============================================================================
+# Run the Home Mind API server
+# ==============================================================================
+
+# Export an environment variable only when the option actually has a value —
+# the server treats empty strings as "unset", but an empty URL still fails
+# its schema validation.
+export_option() {
+    local option="${1}"
+    local variable="${2}"
+    if bashio::config.has_value "${option}"; then
+        export "${variable}=$(bashio::config "${option}")"
+    fi
+}
+
+# Export a boolean option as the literal true/false whenever it is set, so
+# turning one off reaches the server instead of falling back to its default.
+export_bool() {
+    local option="${1}"
+    local variable="${2}"
+    if bashio::config.exists "${option}"; then
+        if bashio::config.true "${option}"; then
+            export "${variable}=true"
+        else
+            export "${variable}=false"
+        fi
+    fi
+}
+
+# Fail before the wait below, so a missing key is reported straight away.
+case "$(bashio::config 'llm_provider')" in
+    anthropic)
+        bashio::config.require 'anthropic_api_key' \
+            "The Anthropic provider needs an API key from https://console.anthropic.com/"
+        ;;
+    openai)
+        bashio::config.require 'openai_api_key' \
+            "The OpenAI provider needs an API key from https://platform.openai.com/"
+        ;;
+    ollama)
+        bashio::config.require 'ollama_base_url' \
+            "The Ollama provider needs the base URL of your Ollama server, for example http://192.168.1.10:11434/v1"
+        ;;
+esac
+
+# A remote Home Assistant cannot use the Supervisor proxy, so it needs a token.
+if bashio::config.has_value 'ha_url' && ! bashio::config.has_value 'ha_token'; then
+    bashio::exit.nok \
+        "ha_url is set but ha_token is empty. A remote Home Assistant needs a long-lived access token."
+fi
+
+# The server exits on startup when Shodh is unreachable, so wait for it.
+bashio::log.info "Waiting for Shodh Memory to become available..."
+for _ in $(seq 1 120); do
+    if curl -fsS "http://127.0.0.1:${SHODH_PORT}/health" > /dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
+if ! curl -fsS "http://127.0.0.1:${SHODH_PORT}/health" > /dev/null 2>&1; then
+    bashio::exit.nok "Shodh Memory did not start within 120 seconds. See the log above for its error."
+fi
+bashio::log.info "Shodh Memory is up"
+
+export PORT="3100"
+export SHODH_URL="http://127.0.0.1:${SHODH_PORT}"
+export SHODH_API_KEY="$(</data/shodh_api_key)"
+# This Shodh runs inside the add-on and serves nobody else, so the server may
+# remove entries in it that are not facts it stored.
+export SHODH_DEDICATED="true"
+export CONVERSATION_DB_PATH="/data/conversations.db"
+# TZ is injected into the container by the Supervisor — Node reads it for the
+# local time it shows the model, so it must not be overwritten with an empty
+# value from an API the add-on may not be allowed to call.
+
+export LOG_LEVEL="$(bashio::config 'log_level')"
+export LLM_PROVIDER="$(bashio::config 'llm_provider')"
+export CONVERSATION_STORAGE="$(bashio::config 'conversation_storage')"
+export MEMORY_TOKEN_LIMIT="$(bashio::config 'memory_token_limit')"
+export MEMORY_CLEANUP_INTERVAL_HOURS="$(bashio::config 'memory_cleanup_interval_hours')"
+
+export_option 'llm_model' 'LLM_MODEL'
+export_option 'anthropic_api_key' 'ANTHROPIC_API_KEY'
+export_option 'openai_api_key' 'OPENAI_API_KEY'
+export_option 'openai_base_url' 'OPENAI_BASE_URL'
+export_option 'openai_max_tokens' 'OPENAI_MAX_TOKENS'
+export_option 'reasoning_effort' 'REASONING_EFFORT'
+export_option 'ollama_base_url' 'OLLAMA_BASE_URL'
+export_option 'custom_prompt' 'CUSTOM_PROMPT'
+export_option 'action_done_reply' 'ACTION_DONE_REPLY'
+export_option 'max_output_tokens' 'MAX_OUTPUT_TOKENS'
+export_option 'device_overrides' 'DEVICE_OVERRIDES'
+export_bool 'layout_from_exposed' 'LAYOUT_FROM_EXPOSED'
+export_bool 'tools_from_exposed' 'TOOLS_FROM_EXPOSED'
+export_option 'api_token' 'API_TOKEN'
+
+# A token set in the options is required from the start. Without one, the
+# add-on generates a token once and keeps it in /data; the server requires it
+# from the first request that carries it, so an integration set up before the
+# token existed keeps working until it picks the token up through discovery.
+if ! bashio::config.has_value 'api_token'; then
+    if [ ! -s /data/.api_token ]; then
+        (umask 077 && head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n' > /data/.api_token)
+    fi
+    export API_TOKEN_AUTO="$(cat /data/.api_token)"
+    export API_TOKEN_STATE_PATH="/data/.api_token_confirmed"
+fi
+
+# Without ha_url the add-on reaches Home Assistant through the Supervisor
+# proxy, which authenticates with the add-on's own token — no long-lived
+# access token needed.
+if bashio::config.has_value 'ha_url'; then
+    export HA_URL="$(bashio::config 'ha_url')"
+    export HA_TOKEN="$(bashio::config 'ha_token')"
+    bashio::log.info "Using the configured Home Assistant at ${HA_URL}"
+    if bashio::config.true 'ha_skip_tls_verify'; then
+        export HA_SKIP_TLS_VERIFY="true"
+    fi
+else
+    export HA_URL="http://supervisor/core"
+    export HA_TOKEN="${SUPERVISOR_TOKEN}"
+    bashio::log.info "Using this Home Assistant through the Supervisor proxy"
+fi
+
+# Announce the add-on to Home Assistant so the integration can be added without
+# typing a URL. Backgrounded on purpose: the server is not listening yet, and
+# the integration probes /api/health before it offers the discovery.
+(
+    for _ in $(seq 1 60); do
+        if curl -fsS "http://127.0.0.1:${PORT}/api/health" > /dev/null 2>&1; then
+            # The token in effect goes with the announcement, so the
+            # integration can send it without the user typing it in.
+            payload=$(jq -nc --arg host "$(hostname)" --argjson port "${PORT}" \
+                --arg token "${API_TOKEN:-${API_TOKEN_AUTO:-}}" \
+                '{host: $host, port: $port} + (if $token == "" then {} else {api_token: $token} end)')
+            if bashio::discovery "home_mind" "${payload}" > /dev/null; then
+                bashio::log.info "Announced to Home Assistant for discovery"
+            else
+                bashio::log.warning \
+                    "Discovery announcement failed — add the integration manually with http://$(hostname):${PORT}"
+            fi
+            exit 0
+        fi
+        sleep 1
+    done
+    bashio::log.warning "Server did not answer in 60s — skipped the discovery announcement"
+) &
+
+cd /opt/home-mind || bashio::exit.nok "Could not enter /opt/home-mind"
+exec node dist/index.js

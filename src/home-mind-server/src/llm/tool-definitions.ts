@@ -31,7 +31,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "get_entities",
     description:
-      "List all Home Assistant entities, optionally filtered by domain (light, sensor, switch, etc.)",
+      "List the Home Assistant entities available to you, optionally filtered by domain (light, sensor, switch, etc.). Entities the user has not exposed to the assistant are not listed and cannot be used.",
     parameters: {
       type: "object",
       properties: {
@@ -62,7 +62,12 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "call_service",
     description:
-      "Call a Home Assistant service to control devices (turn on/off lights, set thermostat, etc.)",
+      "Call a Home Assistant service to control devices (turn on/off lights, set thermostat, etc.). " +
+      "Services that return data (weather.get_forecasts, calendar.get_events, todo.get_items, ...) " +
+      "work too: their result comes back in `service_response`, with no extra flag needed. " +
+      "FORECASTS: weather entities do NOT carry a forecast in their attributes. For tomorrow's " +
+      "weather, rain, or any forecast, call weather.get_forecasts with entity_id set to the weather " +
+      "entity and data {\"type\": \"daily\"} (or \"hourly\"), then read service_response.",
     parameters: {
       type: "object",
       properties: {
@@ -91,7 +96,18 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
     name: "get_history",
     description:
-      "Get historical states for an entity over time (for trend analysis)",
+      "Historical states for one entity, for trend analysis. ALWAYS check the " +
+      "`kind` field before reading the result, which is one of exactly three shapes. " +
+      'kind="raw": `points` holds every reading as {state, last_changed}. ' +
+      'kind="numeric": `buckets` holds {t, n, min, max, mean} per interval, where ' +
+      "`t` is the start of the interval, `bucket_minutes` is its length, and `n` is " +
+      "how many readings fell in it. A short spike appears as a high `max` in one " +
+      "bucket while `mean` stays near normal. " +
+      'kind="state": `buckets` holds {t, n, state, changes}, where `state` is the ' +
+      "value held for most of the interval and `changes` counts transitions within it. " +
+      "Long ranges are ALWAYS returned as buckets and the individual readings are NOT " +
+      "available for them. To examine something more closely, call again with a " +
+      "narrower start_time and end_time, which yields smaller buckets or raw readings.",
     parameters: {
       type: "object",
       properties: {
@@ -111,6 +127,22 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
         },
       },
       required: ["entity_id"],
+    },
+  },
+  {
+    name: "forget_memory",
+    description:
+      "Permanently forget ONE stored memory about the user. Use when the user asks you to forget, delete, or stop remembering a specific thing ('forget that…', 'delete the memory that…', 'that's no longer true'). Set 'query' to the EXACT text of the remembered fact as it appears in 'What You Remember About This User' — copied verbatim, never paraphrased and never translated. The FIRST call NEVER deletes anything: it returns a 'confirmation_required' preview quoting the memory, and relaying that preview IS how you ask the user. Only after the user agrees in their NEXT message do you call this again with the same query to actually forget it. One specific memory per call — NEVER loop it to wipe memories the user did not name. 'Don't forget to X' is a request to REMEMBER or remind, never a reason to call this tool. Your own name and personality are NOT memories and cannot be changed with this tool. Deletion is permanent.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description:
+            "The exact text of the remembered fact to forget, copied verbatim from 'What You Remember About This User' (or from a candidate returned by an earlier call).",
+        },
+      },
+      required: ["query"],
     },
   },
 ];

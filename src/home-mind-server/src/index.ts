@@ -1,9 +1,15 @@
 import "dotenv/config";
 import express from "express";
-import cors from "cors";
 import { createRequire } from "module";
 import { loadConfig } from "./config.js";
-import { createAuthMiddleware } from "./api/auth.js";
+import { createAuthMiddleware, type AutomaticToken } from "./api/auth.js";
+import { listenOrExit } from "./api/listen.js";
+import {
+  OPEN_API_NOTICE,
+  UNPROTECTED_API_NOTIFICATION_ID,
+  scheduleApiTokenNotice,
+} from "./jobs/api-token-notice.js";
+import { mountJsonBody } from "./api/json-body.js";
 
 // Read version from package.json
 const require = createRequire(import.meta.url);
@@ -12,12 +18,13 @@ import { ShodhMemoryStore } from "./memory/shodh-client.js";
 import { createConversationStore } from "./memory/conversation-factory.js";
 import { HomeAssistantClient } from "./ha/client.js";
 import { DeviceScanner } from "./ha/device-scanner.js";
-import { TopologyScanner } from "./ha/topology-scanner.js";
+import { DEFAULT_LAYOUT_DOMAINS, TopologyScanner } from "./ha/topology-scanner.js";
+import { fetchExposedEntities } from "./ha/exposed-entities.js";
+import { AssistExposure } from "./ha/exposure.js";
+import { scheduleNothingExposedNotice } from "./jobs/nothing-exposed-notice.js";
 import { createChatEngine, createFactExtractor } from "./llm/factory.js";
 import { McpManager } from "./mcp/manager.js";
 import { createRouter } from "./api/routes.js";
-import { createSttService } from "./stt/stt-service.js";
-import { createTtsService } from "./tts/tts-service.js";
 import { MemoryCleanupJob } from "./jobs/memory-cleanup.js";
 
 // Load configuration
@@ -31,6 +38,7 @@ console.log(`  Connecting to Shodh Memory: ${config.shodhUrl}`);
 const memory = new ShodhMemoryStore({
   baseUrl: config.shodhUrl,
   apiKey: config.shodhApiKey,
+  dedicated: config.shodhDedicated,
 });
 
 // Verify Shodh is available
@@ -41,6 +49,10 @@ if (!healthy) {
   process.exit(1);
 }
 console.log("  ✓ Memory store: Shodh Memory (cognitive, semantic search)");
+// Not awaited: a slow or failing clean-up must not hold up answering.
+memory.removeForeignEntries().catch((err) => {
+  console.warn(`[memory] Could not check for leftover entries; trying again at the next start: ${String(err)}`);
+});
 
 // Initialize conversation store
 const conversations = createConversationStore(config);
@@ -49,8 +61,19 @@ console.log(`  ✓ Conversation store: ${config.conversationStorage}`);
 const extractor = createFactExtractor(config);
 console.log(`  Fact extractor: ${config.llmProvider}/${config.llmModel}`);
 
-const ha = new HomeAssistantClient(config);
+// One reading of "what may the assistant see", shared by the prompt and the
+// tools — Home Assistant filters both from the same list, and when the two
+// disagreed the layout honoured the user's choices while `search_entities`
+// returned every entity in the house.
+const exposure = new AssistExposure(() =>
+  fetchExposedEntities(config.haUrl, config.haToken, { skipTlsVerify: config.haSkipTlsVerify })
+);
+
+const ha = new HomeAssistantClient(config, config.toolsFromExposed ? exposure : undefined);
 console.log(`  Home Assistant: ${config.haUrl}`);
+console.log(
+  `  Tools: ${config.toolsFromExposed ? "limited to the entities exposed to Assist" : "the whole house (TOOLS_FROM_EXPOSED=false)"}`
+);
 
 let deviceOverrides = {};
 if (config.deviceOverrides) {
@@ -61,7 +84,20 @@ if (config.deviceOverrides) {
   }
 }
 const scanner = new DeviceScanner(ha, 30 * 60 * 1000, deviceOverrides);
-const topology = new TopologyScanner(ha, 30 * 60 * 1000);
+// The layout is sent with every request, so on a large install its size is a
+// standing cost. "all" opts out of filtering; otherwise a comma-separated list
+// overrides the default domain set.
+const layoutDomains =
+  config.layoutDomains?.trim().toLowerCase() === "all"
+    ? null
+    : config.layoutDomains
+      ? config.layoutDomains.split(",").map((d) => d.trim()).filter(Boolean)
+      : DEFAULT_LAYOUT_DOMAINS;
+// The entities the user exposed to Assist are Home Assistant's own answer to
+// "what should the assistant see", so prefer them over the domain heuristic.
+// Reading them needs the websocket API; when that fails the domains apply.
+const exposureProvider = config.layoutFromExposed ? () => exposure.list() : null;
+const topology = new TopologyScanner(ha, 30 * 60 * 1000, layoutDomains, exposureProvider);
 await Promise.all([scanner.scan(), topology.scan()]);
 console.log(`  ✓ Device scanner: ${scanner.getProfiles().length} light profiles loaded`);
 console.log(`  ✓ Topology scanner: home layout ${topology.hasLayout() ? "loaded" : "unavailable"}`);
@@ -80,39 +116,27 @@ if (config.mcpServers) {
 const llm = createChatEngine(config, memory, conversations, extractor, ha, scanner, topology, mcpManager);
 console.log(`  LLM client: ${config.llmProvider}/${config.llmModel}`);
 
-// Initialize STT (optional — only when STT_PROVIDER is set)
-const stt = createSttService(config);
-if (stt) {
-  console.log(`  STT: ${config.sttProvider} / ${config.sttModel}`);
-} else {
-  console.log("  STT: disabled");
-}
-
-// Initialize TTS (optional — only when TTS_PROVIDER is set)
-const tts = createTtsService(config);
-if (tts) {
-  console.log(`  TTS: ${config.ttsProvider} / ${config.ttsModel} (voice: ${config.ttsVoice})`);
-} else {
-  console.log("  TTS: disabled");
-}
-
 // Create Express app
 const app = express();
 
-// CORS middleware (only when CORS_ORIGINS is configured)
-if (config.corsOrigins) {
-  const origins = config.corsOrigins.split(",").map((o) => o.trim());
-  app.use(cors({ origin: origins, credentials: true }));
-  console.log(`  CORS: ${origins.join(", ")}`);
-}
+// Refuses compressed bodies before the token check: see api/json-body.ts.
+mountJsonBody(app);
 
-app.use(express.json());
-
-// API token auth (only when API_TOKEN is configured)
-const authMiddleware = createAuthMiddleware(config.apiToken);
-app.use("/api", authMiddleware);
-
-// Add request logging
+// API token auth: API_TOKEN is enforced from the start, a generated
+// API_TOKEN_AUTO from the first request that carries it (see api/auth.ts).
+const automaticToken: AutomaticToken | undefined =
+  !config.apiToken && config.apiTokenAuto
+    ? {
+        token: config.apiTokenAuto,
+        confirmedPath: config.apiTokenStatePath,
+        onConfirmed: () => {
+          ha.callService("persistent_notification", "dismiss", undefined, {
+            notification_id: UNPROTECTED_API_NOTIFICATION_ID,
+          }).catch(() => {});
+        },
+      }
+    : undefined;
+// Log every request, refused ones included
 app.use((req, res, next) => {
   const start = Date.now();
   res.on("finish", () => {
@@ -122,8 +146,22 @@ app.use((req, res, next) => {
   next();
 });
 
+const authMiddleware = createAuthMiddleware(config.apiToken, automaticToken);
+app.use("/api", authMiddleware);
+console.log(
+  `  API token: ${
+    config.apiToken
+      ? "required"
+      : automaticToken
+        ? authMiddleware.enforced()
+          ? "required (generated, in use by the integration)"
+          : "generated, not yet used by the integration: the API stays open until it is"
+        : "none: anything that can reach the port can use the API"
+  }`
+);
+
 // Mount API routes
-app.use("/api", createRouter(llm, memory, "shodh", version, config.customPrompt, conversations, stt ?? undefined, tts ?? undefined));
+app.use("/api", createRouter(llm, memory, "shodh", version, config.customPrompt, conversations));
 
 // Root endpoint
 app.get("/", (_req, res) => {
@@ -143,7 +181,7 @@ app.get("/", (_req, res) => {
 });
 
 // Start server
-app.listen(config.port, () => {
+listenOrExit(app, config.port, () => {
   console.log(`
 ┌─────────────────────────────────────────┐
 │      Home Mind Server Started           │
@@ -161,13 +199,28 @@ Ready to accept requests at http://localhost:${config.port}
 });
 
 // Start periodic memory cleanup
-const cleanupJob = new MemoryCleanupJob(memory, conversations, config.memoryCleanupIntervalHours);
+const cleanupJob = new MemoryCleanupJob(conversations, config.memoryCleanupIntervalHours);
 cleanupJob.start();
+
+// With the tools bounded, a home that exposes nothing gives the assistant
+// nothing to reach; tell the user why rather than leave Home Mind looking broken.
+// A generated token protects nothing until the integration uses it: say so.
+// With a token of the user's own it is enforced from the start, and the check
+// clears a notice left from before it was set. With no token at all, say that.
+const cancelApiTokenNotice = scheduleApiTokenNotice(ha, () => authMiddleware.enforced(), {
+  notice: config.apiToken || automaticToken ? undefined : OPEN_API_NOTICE,
+});
+
+const cancelExposureNotice = config.toolsFromExposed
+  ? scheduleNothingExposedNotice(ha, exposure)
+  : () => {};
 
 // Graceful shutdown
 process.on("SIGTERM", async () => {
   console.log("Shutting down...");
   cleanupJob.stop();
+  cancelExposureNotice();
+  cancelApiTokenNotice();
   if (mcpManager) await mcpManager.disconnect();
   conversations.close();
   memory.close();
@@ -177,6 +230,8 @@ process.on("SIGTERM", async () => {
 process.on("SIGINT", async () => {
   console.log("Shutting down...");
   cleanupJob.stop();
+  cancelExposureNotice();
+  cancelApiTokenNotice();
   if (mcpManager) await mcpManager.disconnect();
   conversations.close();
   memory.close();

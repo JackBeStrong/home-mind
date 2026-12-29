@@ -1,3 +1,5 @@
+import { APIError } from "openai/error";
+import { captureConsole } from "../test-console.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const mockCreate = vi.fn();
@@ -271,6 +273,27 @@ describe("OpenAIFactExtractor", () => {
     expect(result).toEqual([]);
   });
 
+  it("never logs a broken answer, which holds what the user said", async () => {
+    const logged = captureConsole();
+    for (const content of ["User's dog is Fido", "[{User's dog is Fido}]"]) {
+      mockCreate.mockResolvedValue({ choices: [{ message: { content } }] });
+      expect(await extractor.extract("test", "test")).toEqual([]);
+    }
+    expect(logged()).toContain("characters");
+    expect(logged()).not.toContain("Fido");
+  });
+
+  it("logs why the provider refused, without what it sent back", async () => {
+    const logged = captureConsole();
+    mockCreate.mockRejectedValue(
+      APIError.generate(400, { error: { message: "Not allowed", flagged_input: "Fido" } }, undefined, new Headers({ "set-cookie": "cookie" }))
+    );
+    expect(await extractor.extract("My dog is Fido", "Noted.")).toEqual([]);
+    expect(logged()).toContain("HTTP 400");
+    expect(logged()).toContain("Not allowed");
+    expect(logged()).not.toMatch(/Fido|cookie/);
+  });
+
   it("drops single objects that are not fact-shaped", async () => {
     // {not: "array"} now wraps to [{not: "array"}] but fails the
     // content/category filter — net result is still [].
@@ -392,7 +415,7 @@ describe("OpenAIFactExtractor", () => {
       });
     });
 
-    it("uses default max_tokens=1000 when not configured", async () => {
+    it("leaves room for thinking when no limit is configured", async () => {
       mockCreate.mockResolvedValue({
         choices: [{ message: { content: "[]" } }],
       });
@@ -400,7 +423,7 @@ describe("OpenAIFactExtractor", () => {
 
       await ext.extract("u", "a", []);
 
-      expect(mockCreate.mock.calls[0][0].max_tokens).toBe(1000);
+      expect(mockCreate.mock.calls[0][0].max_tokens).toBe(4096);
     });
 
     it("uses the configured max_tokens override", async () => {

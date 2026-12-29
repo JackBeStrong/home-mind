@@ -164,7 +164,7 @@ describe("createFactExtractor", () => {
     const config = {
       llmProvider: "anthropic",
       anthropicApiKey: "ant-key",
-      llmModel: "claude-haiku-4-5-20251001",
+      llmModel: "claude-haiku-5-5",
     } as Config;
 
     const extractor = createFactExtractor(config);
@@ -172,7 +172,7 @@ describe("createFactExtractor", () => {
     expect(extractor).toBeInstanceOf(FactExtractor);
     expect(FactExtractorSpy).toHaveBeenCalledWith(
       "ant-key",
-      "claude-haiku-4-5-20251001"
+      "claude-haiku-5-5"
     );
   });
 
@@ -192,6 +192,7 @@ describe("createFactExtractor", () => {
       "gpt-4o-mini",
       "https://proxy.example.com",
       undefined,
+      undefined,
       undefined
     );
   });
@@ -208,6 +209,7 @@ describe("createFactExtractor", () => {
     expect(OpenAIFactExtractorSpy).toHaveBeenCalledWith(
       "oai-key",
       "gpt-4o-mini",
+      undefined,
       undefined,
       undefined,
       undefined
@@ -228,6 +230,7 @@ describe("createFactExtractor", () => {
       "llama3.1",
       "http://localhost:11434/v1",
       undefined,
+      undefined,
       undefined
     );
   });
@@ -247,7 +250,27 @@ describe("createFactExtractor", () => {
       "llama3.1",
       "http://192.168.1.50:11434/v1",
       undefined,
+      undefined,
       undefined
     );
+  });
+});
+
+describe("reasoning effort", () => {
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("reaches the extractor for every OpenAI-compatible provider", () => {
+    for (const llmProvider of ["openai", "ollama"] as const) {
+      createFactExtractor({
+        llmProvider,
+        llmModel: "m",
+        openaiApiKey: "k",
+        reasoningEffort: "low",
+      } as Config);
+    }
+
+    expect(OpenAIFactExtractorSpy.mock.calls.map((c) => c[5])).toEqual(["low", "low"]);
   });
 });

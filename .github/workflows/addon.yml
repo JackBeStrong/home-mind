@@ -1,0 +1,88 @@
+name: Add-on
+
+# The add-on arrived as 25 files that nothing validated. Two things can break it
+# without anyone noticing until a user's install fails:
+#
+#   1. The Dockerfile stops building.
+#   2. HOME_MIND_REF points at a tag that does not exist. The server is fetched
+#      from codeload by tag, so an untagged version cannot be built at all.
+on:
+  push:
+    branches: [main]
+    paths: ["home_mind/**", "src/home-mind-server/package.json", ".github/workflows/addon.yml"]
+  pull_request:
+    paths: ["home_mind/**", "src/home-mind-server/package.json", ".github/workflows/addon.yml"]
+
+# The job token gets only what the jobs need. Without this it inherits the
+# repository default, which CodeQL flags (actions/missing-workflow-permissions);
+# a job that needs more, such as pushing an image, says so on the job itself.
+permissions:
+  contents: read
+
+jobs:
+  pin:
+    name: Server pin points somewhere real
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # The repo is public, so the `git ls-remote` below works without
+          # credentials; the job token need not stay in .git/config.
+          persist-credentials: false
+
+      - name: HOME_MIND_REF matches package.json and the tag exists
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          server=$(node -p "require('./src/home-mind-server/package.json').version")
+          ref=$(sed -n 's/^ARG HOME_MIND_REF=\(.*\)$/\1/p' home_mind/Dockerfile)
+          echo "server package.json : $server"
+          echo "HOME_MIND_REF       : $ref"
+
+          tag_exists() { git ls-remote --exit-code --tags origin "refs/tags/$1" >/dev/null 2>&1; }
+
+          if [ "$ref" != "v$server" ]; then
+            # A pull request that bumps the server cannot bump the add-on in
+            # the same change: the tag it would point at is cut after the
+            # merge. That is the expected state, so say so and pass, as long
+            # as the add-on still points at a released server. On main the
+            # mismatch stays an error until the add-on bump lands.
+            if [ "$EVENT" = "pull_request" ] && ! tag_exists "v$server" && tag_exists "$ref"; then
+              echo "::notice file=home_mind/Dockerfile::Release pending: after merging, tag v$server, then bump HOME_MIND_REF and the add-on version. Until then the add-on builds $ref."
+              exit 0
+            fi
+            echo "::error file=home_mind/Dockerfile::HOME_MIND_REF is $ref but the server is $server. The add-on would build an old server. Bump HOME_MIND_REF to v$server."
+            exit 1
+          fi
+
+          # The tag has to exist before the add-on can reference it, so a bump
+          # that runs ahead of the release is caught here rather than on a
+          # user's machine. Order: tag first, then point the add-on at it.
+          if ! tag_exists "$ref"; then
+            echo "::error file=home_mind/Dockerfile::Tag $ref does not exist on origin, so this add-on cannot be built. Tag and push $ref first, then bump the add-on."
+            exit 1
+          fi
+          echo "OK: $ref exists and matches the server version."
+
+  build:
+    name: Image builds
+    runs-on: ubuntu-latest
+    needs: pin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Build only, never push. Users build this add-on on their own machine,
+      # so there is no registry to publish to and nothing to sign.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: home_mind
+          push: false
+          build-args: |
+            BUILD_FROM=ghcr.io/home-assistant/amd64-base-debian:bookworm-2026.02.0
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

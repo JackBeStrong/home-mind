@@ -1,19 +1,25 @@
 import { Router, Request, Response } from "express";
 import { z } from "zod";
-import multer from "multer";
 import type { IChatEngine } from "../llm/interface.js";
+import { loggableError, providerStatus, publicErrorMessage } from "../llm/provider-error.js";
 import type { IMemoryStore } from "../memory/interface.js";
 import type { IConversationStore } from "../memory/types.js";
-import type { ISttService } from "../stt/stt-service.js";
-import type { ITtsService } from "../tts/tts-service.js";
-
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 
 // Request validation schemas
-const ChatRequestSchema = z.object({
+export const ChatRequestSchema = z.object({
   message: z.string().min(1, "Message is required"),
-  userId: z.string().default("default"),
-  conversationId: z.string().optional(),
+  // JSON callers send an explicit null for "no value" at least as often as
+  // they omit the key — HA's conversation.process without a conversation_id
+  // arrives as `"conversationId": null`. `.optional()`/`.default()` only
+  // cover ABSENT, so both fields accept null and normalize it here.
+  userId: z
+    .string()
+    .nullish()
+    .transform((v) => v ?? "default"),
+  conversationId: z
+    .string()
+    .nullish()
+    .transform((v) => v ?? undefined),
   isVoice: z.boolean().default(false),
   customPrompt: z.string().optional(),
 });
@@ -30,15 +36,57 @@ const AddFactSchema = z.object({
   ]),
 });
 
+/**
+ * Remembers the last persona we announced, so the log line appears once and
+ * again only when it changes — not on every message.
+ */
+let lastPersonaSignature = "";
+
+/**
+ * Say out loud which persona a request will actually run with, and where it
+ * came from.
+ *
+ * TWO custom-prompt settings exist and only one wins: a client (the Home
+ * Assistant integration) can send `customPrompt` per request, and that
+ * overrides the server-level CUSTOM_PROMPT. Someone who fills in one while the
+ * other silently overrides it gets no signal at all, and the effective prompt
+ * is otherwise invisible from outside the process — which is exactly how a
+ * persona that "does nothing" turns into days of guessing.
+ *
+ * Exported for testing.
+ */
+export function describePersonaSource(
+  requestPrompt?: string,
+  serverDefault?: string
+): string {
+  const fromRequest = Boolean(requestPrompt?.trim());
+  const fromServer = Boolean(serverDefault?.trim());
+  const text = (fromRequest ? requestPrompt : fromServer ? serverDefault : "") ?? "";
+  const flat = text.replace(/\s+/g, " ").trim();
+  const preview = flat ? `: "${flat.slice(0, 60)}${flat.length > 60 ? "\u2026" : ""}"` : "";
+
+  if (fromRequest && fromServer) {
+    return `custom prompt from the client/integration${preview} \u2014 NOTE: the server's CUSTOM_PROMPT is also set and is being overridden by this one`;
+  }
+  if (fromRequest) return `custom prompt from the client/integration${preview}`;
+  if (fromServer) return `custom prompt from the server configuration (CUSTOM_PROMPT)${preview}`;
+  return "built-in default identity (no custom prompt set anywhere)";
+}
+
+function logPersonaSource(requestPrompt?: string, serverDefault?: string): void {
+  const signature = describePersonaSource(requestPrompt, serverDefault);
+  if (signature === lastPersonaSignature) return;
+  lastPersonaSignature = signature;
+  console.log(`[persona] ${signature}`);
+}
+
 export function createRouter(
   llm: IChatEngine,
   memory: IMemoryStore,
   memoryBackend: "sqlite" | "shodh" = "sqlite",
   version: string = "0.0.0",
   defaultCustomPrompt?: string,
-  conversations?: IConversationStore,
-  stt?: ISttService,
-  tts?: ITtsService
+  conversations?: IConversationStore
 ): Router {
   const router = Router();
 
@@ -51,24 +99,28 @@ export function createRouter(
     try {
       const parsed = ChatRequestSchema.safeParse(req.body);
       if (!parsed.success) {
-        return res.status(400).json({
+        res.status(400).json({
           error: "Invalid request",
-          details: parsed.error.errors,
+          details: parsed.error.issues,
         });
+        return;
       }
 
       // Use streaming internally (no callback = just faster processing)
+      logPersonaSource(parsed.data.customPrompt, defaultCustomPrompt);
+
       const response = await llm.chat({
         ...parsed.data,
         customPrompt: parsed.data.customPrompt ?? defaultCustomPrompt,
       });
       res.json(response);
     } catch (error) {
-      console.error("Chat error:", error);
-      if ((error as any)?.status === 402) {
-        return res.status(402).json({ error: "usage_limit_reached" });
+      console.error("Chat error:", loggableError(error));
+      if (providerStatus(error) === 402) {
+        res.status(402).json({ error: "usage_limit_reached" });
+        return;
       }
-      const message = error instanceof Error ? error.message : "Unknown error";
+      const message = publicErrorMessage(error);
       res.status(500).json({ error: message });
     }
   });
@@ -82,10 +134,11 @@ export function createRouter(
     try {
       const parsed = ChatRequestSchema.safeParse(req.body);
       if (!parsed.success) {
-        return res.status(400).json({
+        res.status(400).json({
           error: "Invalid request",
-          details: parsed.error.errors,
+          details: parsed.error.issues,
         });
+        return;
       }
 
       // Set up SSE headers
@@ -95,6 +148,8 @@ export function createRouter(
       res.flushHeaders();
 
       // Stream chunks to client
+      logPersonaSource(parsed.data.customPrompt, defaultCustomPrompt);
+
       const response = await llm.chat({
         ...parsed.data,
         customPrompt: parsed.data.customPrompt ?? defaultCustomPrompt,
@@ -106,13 +161,13 @@ export function createRouter(
       res.write(`event: done\ndata: ${JSON.stringify(response)}\n\n`);
       res.end();
     } catch (error) {
-      console.error("Chat stream error:", error);
-      if ((error as any)?.status === 402) {
+      console.error("Chat stream error:", loggableError(error));
+      if (providerStatus(error) === 402) {
         res.write(`event: error\ndata: ${JSON.stringify({ error: "usage_limit_reached" })}\n\n`);
         res.end();
         return;
       }
-      const message = error instanceof Error ? error.message : "Unknown error";
+      const message = publicErrorMessage(error);
       res.write(`event: error\ndata: ${JSON.stringify({ error: message })}\n\n`);
       res.end();
     }
@@ -148,10 +203,11 @@ export function createRouter(
       const parsed = AddFactSchema.safeParse(req.body);
 
       if (!parsed.success) {
-        return res.status(400).json({
+        res.status(400).json({
           error: "Invalid request",
-          details: parsed.error.errors,
+          details: parsed.error.issues,
         });
+        return;
       }
 
       const { content, category } = parsed.data;
@@ -219,7 +275,8 @@ export function createRouter(
    */
   router.get("/admin/conversations", async (_req: Request, res: Response) => {
     if (!conversations) {
-      return res.status(501).json({ error: "Conversation store not available" });
+      res.status(501).json({ error: "Conversation store not available" });
+      return;
     }
 
     try {
@@ -244,7 +301,8 @@ export function createRouter(
    */
   router.get("/conversations/:userId", async (req: Request, res: Response) => {
     if (!conversations) {
-      return res.status(501).json({ error: "Conversation store not available" });
+      res.status(501).json({ error: "Conversation store not available" });
+      return;
     }
 
     try {
@@ -264,7 +322,8 @@ export function createRouter(
    */
   router.get("/conversations/:userId/:conversationId", async (req: Request, res: Response) => {
     if (!conversations) {
-      return res.status(501).json({ error: "Conversation store not available" });
+      res.status(501).json({ error: "Conversation store not available" });
+      return;
     }
 
     try {
@@ -284,7 +343,8 @@ export function createRouter(
    */
   router.delete("/conversations/:userId/:conversationId", async (req: Request, res: Response) => {
     if (!conversations) {
-      return res.status(501).json({ error: "Conversation store not available" });
+      res.status(501).json({ error: "Conversation store not available" });
+      return;
     }
 
     try {
@@ -299,60 +359,6 @@ export function createRouter(
     } catch (error) {
       console.error("Delete conversation error:", error);
       const message = error instanceof Error ? error.message : "Unknown error";
-      res.status(500).json({ error: message });
-    }
-  });
-
-  /**
-   * POST /api/stt
-   * Transcribe audio to text using Whisper (HomeMind App only).
-   * Accepts multipart/form-data with an "audio" field.
-   * Returns 501 when STT_PROVIDER is not configured.
-   */
-  router.post("/stt", upload.single("audio"), async (req: Request, res: Response) => {
-    if (!stt) {
-      return res.status(501).json({ error: "STT is not enabled on this server" });
-    }
-
-    if (!req.file) {
-      return res.status(400).json({ error: "No audio file provided (field name: audio)" });
-    }
-
-    try {
-      const { buffer, mimetype, originalname } = req.file;
-      const language = typeof req.body.language === "string" && req.body.language ? req.body.language : undefined;
-      const text = await stt.transcribe(buffer, mimetype, originalname || "audio.webm", language);
-      res.json({ text });
-    } catch (error) {
-      console.error("STT error:", error);
-      const message = error instanceof Error ? error.message : "Transcription failed";
-      res.status(500).json({ error: message });
-    }
-  });
-
-  /**
-   * POST /api/tts
-   * Synthesize text to speech (HomeMind App only).
-   * Accepts JSON { text, language? } and returns audio/mpeg.
-   * Returns 501 when TTS_PROVIDER is not configured.
-   */
-  router.post("/tts", async (req: Request, res: Response) => {
-    if (!tts) {
-      return res.status(501).json({ error: "TTS is not enabled on this server" });
-    }
-
-    const { text, language } = req.body;
-    if (typeof text !== "string" || !text.trim()) {
-      return res.status(400).json({ error: "text is required" });
-    }
-
-    try {
-      const audio = await tts.synthesize(text, language);
-      res.setHeader("Content-Type", "audio/mpeg");
-      res.send(audio);
-    } catch (error) {
-      console.error("TTS error:", error);
-      const message = error instanceof Error ? error.message : "Synthesis failed";
       res.status(500).json({ error: message });
     }
   });

@@ -22,6 +22,8 @@ describe("loadConfig", () => {
     delete process.env.OPENAI_API_KEY;
     delete process.env.OPENAI_BASE_URL;
     delete process.env.OLLAMA_BASE_URL;
+    delete process.env.REASONING_EFFORT;
+    delete process.env.ACTION_DONE_REPLY;
     delete process.env.HA_URL;
     delete process.env.HA_TOKEN;
     delete process.env.HA_SKIP_TLS_VERIFY;
@@ -51,7 +53,7 @@ describe("loadConfig", () => {
     expect(config.port).toBe(3100);
     expect(config.logLevel).toBe("info");
     expect(config.llmProvider).toBe("anthropic");
-    expect(config.llmModel).toBe("claude-haiku-4-5-20251001");
+    expect(config.llmModel).toBe("claude-haiku-5-5");
     expect(config.haUrl).toBe("http://localhost:8123");
     expect(config.haToken).toBe("test-token");
     expect(config.shodhUrl).toBe("http://localhost:3030");
@@ -109,7 +111,7 @@ describe("loadConfig", () => {
     // Empty LLM_PROVIDER falls back to default "anthropic"
     expect(config.llmProvider).toBe("anthropic");
     // Empty LLM_MODEL falls back to default
-    expect(config.llmModel).toBe("claude-haiku-4-5-20251001");
+    expect(config.llmModel).toBe("claude-haiku-5-5");
     // Empty optional fields become undefined
     expect(config.openaiApiKey).toBeUndefined();
     expect(config.openaiBaseUrl).toBeUndefined();
@@ -245,5 +247,69 @@ describe("loadConfig", () => {
     const config = await loadConfigFresh();
 
     expect(config.ollamaBaseUrl).toBeUndefined();
+  });
+
+  it("defaults ACTION_DONE_REPLY to Done. and reads an override", async () => {
+    Object.assign(process.env, BASE_ENV);
+    expect((await loadConfigFresh()).actionDoneReply).toBe("Done.");
+
+    process.env.ACTION_DONE_REPLY = "Hotovo.";
+    expect((await loadConfigFresh()).actionDoneReply).toBe("Hotovo.");
+  });
+
+  it("rejects an unknown REASONING_EFFORT", async () => {
+    Object.assign(process.env, BASE_ENV);
+    process.env.REASONING_EFFORT = "extreme";
+    const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+      throw new Error("exit");
+    }) as never);
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(loadConfigFresh()).rejects.toThrow("exit");
+    expect(exit).toHaveBeenCalledWith(1);
+  });
+
+  it("reads REASONING_EFFORT", async () => {
+    Object.assign(process.env, BASE_ENV);
+    process.env.REASONING_EFFORT = "low";
+
+    const config = await loadConfigFresh();
+
+    expect(config.reasoningEffort).toBe("low");
+  });
+
+  // zod 4 returns a .default() value without running the transform, so a
+  // string default like "false" would come out truthy. These settings use
+  // .prefault() instead; both the defaults and explicit values must arrive
+  // as real booleans.
+  describe("boolean settings", () => {
+    beforeEach(() => {
+      delete process.env.LAYOUT_FROM_EXPOSED;
+      delete process.env.TOOLS_FROM_EXPOSED;
+    });
+
+    it("default to TLS checks on and the exposure list respected", async () => {
+      Object.assign(process.env, BASE_ENV);
+
+      const config = await loadConfigFresh();
+
+      expect(config.haSkipTlsVerify).toBe(false);
+      expect(config.layoutFromExposed).toBe(true);
+      expect(config.toolsFromExposed).toBe(true);
+    });
+
+    it("read explicit values", async () => {
+      Object.assign(process.env, BASE_ENV, {
+        HA_SKIP_TLS_VERIFY: "true",
+        LAYOUT_FROM_EXPOSED: "false",
+        TOOLS_FROM_EXPOSED: "false",
+      });
+
+      const config = await loadConfigFresh();
+
+      expect(config.haSkipTlsVerify).toBe(true);
+      expect(config.layoutFromExposed).toBe(false);
+      expect(config.toolsFromExposed).toBe(false);
+    });
   });
 });

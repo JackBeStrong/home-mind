@@ -1,9 +1,20 @@
+import { captureConsole } from "../test-console.js";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { handleToolCall, extractAndStoreFacts, filterExtractedFacts, normalizeTimestamp, truncateHistory } from "./tool-handler.js";
+import { handleToolCall, extractAndStoreFacts, filterExtractedFacts, normalizeTimestamp, type ToolContext } from "./tool-handler.js";
+import { clearConversation, markShown } from "./forget-confirmations.js";
 import type { HomeAssistantClient } from "../ha/client.js";
+import { notExposedMessage } from "../ha/exposure.js";
 import type { IMemoryStore } from "../memory/interface.js";
 import type { IFactExtractor } from "./interface.js";
 import type { ExtractedFact } from "../memory/types.js";
+
+/** A new turn: the user has seen the answer to the one before. */
+let previousTurn = "";
+function nextTurn(turnId: string): string {
+  if (turnId !== previousTurn) markShown(previousTurn);
+  previousTurn = turnId;
+  return turnId;
+}
 
 describe("handleToolCall", () => {
   let ha: HomeAssistantClient;
@@ -14,6 +25,7 @@ describe("handleToolCall", () => {
       getEntities: vi.fn().mockResolvedValue([{ entity_id: "light.kitchen" }]),
       searchEntities: vi.fn().mockResolvedValue([{ entity_id: "light.bed" }]),
       callService: vi.fn().mockResolvedValue({ success: true }),
+      callServiceAsAssistant: vi.fn().mockResolvedValue({ success: true }),
       getHistory: vi.fn().mockResolvedValue([{ state: "22" }]),
     } as unknown as HomeAssistantClient;
   });
@@ -29,6 +41,43 @@ describe("handleToolCall", () => {
 
     expect(ha.getState).toHaveBeenCalledWith("light.kitchen");
     expect(result).toEqual({ state: "on" });
+  });
+
+  it("hands the model no credentials or coordinates", async () => {
+    vi.mocked(ha.getState).mockResolvedValueOnce({
+      entity_id: "sensor.garden",
+      state: "idle",
+      attributes: { access_token: "abc", entity_picture: "/api/picture/garden?token=abc", friendly_name: "Garden" },
+      last_changed: "",
+      last_updated: "",
+    });
+    expect(await handleToolCall(ha, "get_state", { entity_id: "sensor.garden" })).toEqual({
+      entity_id: "sensor.garden",
+      state: "idle",
+      attributes: { friendly_name: "Garden" },
+      last_changed: "",
+      last_updated: "",
+    });
+    const phone = { entity_id: "device_tracker.phone", state: "home", attributes: { latitude: 46, longitude: 14, friendly_name: "Phone" } };
+    const shown = [{ entity_id: "device_tracker.phone", state: "home", attributes: { friendly_name: "Phone" } }];
+    vi.mocked(ha.getEntities).mockResolvedValueOnce([phone] as never);
+    expect(await handleToolCall(ha, "get_entities", {})).toEqual(shown);
+    vi.mocked(ha.searchEntities).mockResolvedValueOnce([phone] as never);
+    expect(await handleToolCall(ha, "search_entities", { query: "phone" })).toEqual(shown);
+    vi.mocked(ha.callServiceAsAssistant).mockResolvedValueOnce({ changed_states: [phone], service_response: {} } as never);
+    expect(await handleToolCall(ha, "call_service", { domain: "light", service: "turn_on", entity_id: "light.kitchen" })).toEqual({
+      changed_states: shown,
+      service_response: {},
+    });
+    vi.mocked(ha.getHistory).mockResolvedValueOnce([
+      { entity_id: "sensor.van", state: "46.0512,14.5051", last_changed: "2026-01-01T08:00:00Z" },
+      { entity_id: "sensor.van", state: "parked", last_changed: "2026-01-01T09:00:00Z" },
+    ] as never);
+    expect(await handleToolCall(ha, "get_history", { entity_id: "sensor.van" })).toEqual({
+      entity_id: "sensor.van",
+      kind: "raw",
+      points: [{ last_changed: "2026-01-01T08:00:00Z" }, { state: "parked", last_changed: "2026-01-01T09:00:00Z" }],
+    });
   });
 
   it("dispatches get_entities to ha.getEntities", async () => {
@@ -55,7 +104,7 @@ describe("handleToolCall", () => {
     expect(result).toEqual([{ entity_id: "light.bed" }]);
   });
 
-  it("dispatches call_service to ha.callService", async () => {
+  it("dispatches call_service to ha.callServiceAsAssistant", async () => {
     const result = await handleToolCall(ha, "call_service", {
       domain: "light",
       service: "turn_on",
@@ -63,9 +112,10 @@ describe("handleToolCall", () => {
       data: { brightness: 255 },
     });
 
-    expect(ha.callService).toHaveBeenCalledWith("light", "turn_on", "light.kitchen", {
+    expect(ha.callServiceAsAssistant).toHaveBeenCalledWith("light", "turn_on", "light.kitchen", {
       brightness: 255,
     });
+    expect(ha.callService).not.toHaveBeenCalled();
     expect(result).toEqual({ success: true });
   });
 
@@ -81,7 +131,13 @@ describe("handleToolCall", () => {
       "2026-01-01T00:00:00Z",
       "2026-01-02T00:00:00Z"
     );
-    expect(result).toEqual([{ state: "22" }]);
+    // A short history is summarized as raw points, keyed by entity so the model
+    // is not told the id on every row.
+    expect(result).toEqual({
+      entity_id: "sensor.temp",
+      kind: "raw",
+      points: [{ state: "22", last_changed: undefined }],
+    });
   });
 
   it("returns error for unknown tool", async () => {
@@ -110,6 +166,21 @@ describe("handleToolCall", () => {
     });
 
     expect(result).toEqual({ error: "string error" });
+  });
+
+  it("hands the model the reason an unexposed entity was refused", async () => {
+    // The client refuses before the request goes out; this is the contract that
+    // the refusal reaches the model as words instead of failing the turn.
+    (ha.getState as ReturnType<typeof vi.fn>).mockRejectedValue(
+      new Error(notExposedMessage("light.kitchen_table_1"))
+    );
+
+    const result = await handleToolCall(ha, "get_state", {
+      entity_id: "light.kitchen_table_1",
+    });
+
+    expect(result).toEqual({ error: expect.stringContaining("not available to you") });
+    expect(result).toEqual({ error: expect.stringContaining("Do not retry") });
   });
 });
 
@@ -386,6 +457,7 @@ describe("handleToolCall get_history normalization", () => {
       getEntities: vi.fn().mockResolvedValue([]),
       searchEntities: vi.fn().mockResolvedValue([]),
       callService: vi.fn().mockResolvedValue({ success: true }),
+      callServiceAsAssistant: vi.fn().mockResolvedValue({ success: true }),
       getHistory: vi.fn().mockResolvedValue([{ state: "22" }]),
     } as unknown as HomeAssistantClient;
   });
@@ -435,37 +507,317 @@ describe("handleToolCall get_history normalization", () => {
   });
 });
 
-describe("truncateHistory", () => {
-  it("strips attributes and keeps all entries when under limit", () => {
-    const entries = [
-      { entity_id: "sensor.temp", state: "22", attributes: { unit: "°C", friendly_name: "Temperature", icon: "mdi:thermometer" }, last_changed: "2026-01-01T00:00:00Z", last_updated: "2026-01-01T00:00:00Z" },
-      { entity_id: "sensor.temp", state: "23", attributes: { unit: "°C", friendly_name: "Temperature", icon: "mdi:thermometer" }, last_changed: "2026-01-01T01:00:00Z", last_updated: "2026-01-01T01:00:00Z" },
-    ];
 
-    const result = truncateHistory(entries);
-    expect(result).toHaveLength(2);
-    expect(result[0]).toEqual({ entity_id: "sensor.temp", state: "22", last_changed: "2026-01-01T00:00:00Z" });
-    // No attributes in output
-    expect((result[0] as any).attributes).toBeUndefined();
+describe("handleToolCall forget_memory", () => {
+  const CONV = "conv-forget";
+  const ha = {} as unknown as HomeAssistantClient;
+  let memory: IMemoryStore;
+
+  const fact = (id: string, content: string) => ({
+    id, userId: "user-1", content,
+    category: "identity" as const, confidence: 1,
+    createdAt: new Date("2026-01-01T00:00:00Z"),
+    lastUsed: new Date("2026-01-01T00:00:00Z"),
+    useCount: 0,
+  });
+  const CANARY = "User's test canary word is bumblebee";
+  const ctx = (turnId: string): ToolContext => ({
+    conversationId: CONV, turnId: nextTurn(turnId), userId: "user-1", memory,
   });
 
-  it("downsamples to MAX_HISTORY_ENTRIES when over limit", () => {
-    const entries = Array.from({ length: 500 }, (_, i) => ({
-      entity_id: "sensor.temp",
-      state: String(20 + (i % 10)),
-      attributes: { unit: "°C" },
-      last_changed: `2026-01-01T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00Z`,
-      last_updated: `2026-01-01T${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}:00Z`,
-    }));
-
-    const result = truncateHistory(entries);
-    expect(result.length).toBeLessThanOrEqual(200);
-    // First and last preserved
-    expect(result[0].state).toBe(entries[0].state);
-    expect(result[result.length - 1].state).toBe(entries[entries.length - 1].state);
+  beforeEach(() => {
+    clearConversation(CONV);
+    memory = {
+      getFacts: vi.fn().mockResolvedValue([fact("f-1", CANARY)]),
+      deleteFact: vi.fn().mockResolvedValue(true),
+    } as unknown as IMemoryStore;
   });
 
-  it("returns empty array for empty input", () => {
-    expect(truncateHistory([])).toEqual([]);
+  afterEach(() => vi.clearAllMocks());
+
+  it("errors without memory/userId and deletes nothing", async () => {
+    const r = (await handleToolCall(ha, "forget_memory", { query: CANARY }, { conversationId: CONV, turnId: "t1" })) as { error?: string };
+    expect(r.error).toBeDefined();
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+  });
+
+  it("REFUSES when there is no conversation to confirm in", async () => {
+    // A one-shot caller has nobody to ask, and a deleted memory is not
+    // recoverable — so refuse rather than fall through to the delete.
+    const r = (await handleToolCall(ha, "forget_memory", { query: CANARY }, { userId: "user-1", memory })) as {
+      error?: string; success?: boolean;
+    };
+    expect(r.success).toBeUndefined();
+    expect(r.error).toMatch(/conversation/i);
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+  });
+
+  it("first call previews with the exact content and deletes nothing", async () => {
+    const context = ctx("t1");
+    const r = (await handleToolCall(ha, "forget_memory", { query: CANARY }, context)) as {
+      confirmation_required?: boolean; memory_to_forget?: string;
+    };
+    expect(r.confirmation_required).toBe(true);
+    expect(r.memory_to_forget).toBe(CANARY);
+    expect(context.forgetTargets).toContain(CANARY);
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+  });
+
+  it("re-calling in the SAME turn still previews", async () => {
+    await handleToolCall(ha, "forget_memory", { query: CANARY }, ctx("t1"));
+    const second = (await handleToolCall(ha, "forget_memory", { query: CANARY }, ctx("t1"))) as { confirmation_required?: boolean };
+    expect(second.confirmation_required).toBe(true);
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+  });
+
+  it("commits on a later-turn re-call", async () => {
+    await handleToolCall(ha, "forget_memory", { query: CANARY }, ctx("t1"));
+    const second = (await handleToolCall(ha, "forget_memory", { query: CANARY }, ctx("t2"))) as { success?: boolean };
+    expect(memory.deleteFact).toHaveBeenCalledWith("user-1", "f-1");
+    expect(second.success).toBe(true);
+  });
+
+  it("previews again when the same request is sent once more", async () => {
+    const message = "forget my test canary word";
+    await handleToolCall(ha, "forget_memory", { query: CANARY }, { ...ctx("t1"), message });
+    expect(await handleToolCall(ha, "forget_memory", { query: CANARY }, { ...ctx("t2"), message })).toMatchObject({
+      confirmation_required: true,
+    });
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+    expect(await handleToolCall(ha, "forget_memory", { query: CANARY }, { ...ctx("t3"), message: "yes" })).toMatchObject({
+      success: true,
+    });
+  });
+
+  it("does not take the request for a yes after it asked which memory was meant", async () => {
+    memory.getFacts = vi.fn().mockResolvedValue([fact("f-1", "My dog is called Fido"), fact("f-2", "My dog is called Bruno")]);
+    const opening = "Please forget my dog's name";
+    const ask = (turnId: string, query: string, message: string, previous?: "question") =>
+      handleToolCall(ha, "forget_memory", { query }, { ...ctx(turnId), message, previous });
+    expect(await ask("t1", "My dog is called", opening)).toMatchObject({ needs_disambiguation: true });
+    expect(await ask("t2", "My dog is called Fido", "Fido", "question")).toMatchObject({ confirmation_required: true });
+    expect(await ask("t3", "My dog is called Fido", opening, "question")).toMatchObject({ confirmation_required: true });
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+    expect(await ask("t4", "My dog is called Fido", "yes", "question")).toMatchObject({ success: true });
+  });
+
+  it("takes a second yes for a yes when the first one answered the assistant", async () => {
+    const yes = { message: "yes", previous: "question" as const };
+    await handleToolCall(ha, "forget_memory", { query: CANARY }, { ...ctx("t1"), ...yes });
+    expect(await handleToolCall(ha, "forget_memory", { query: CANARY }, { ...ctx("t2"), ...yes })).toMatchObject({
+      success: true,
+    });
+  });
+
+  it("commits on a later-turn REWORDED query resolving to the same fact", async () => {
+    await handleToolCall(ha, "forget_memory", { query: "my test canary word is bumblebee" }, ctx("t1"));
+    const second = (await handleToolCall(ha, "forget_memory", { query: "users test canary word is bumblebee" }, ctx("t2"))) as { success?: boolean };
+    expect(second.success).toBe(true);
+  });
+
+  it("returns no_match without deleting", async () => {
+    const r = (await handleToolCall(ha, "forget_memory", { query: "the weather in Ljubljana" }, ctx("t1"))) as { no_match?: boolean };
+    expect(r.no_match).toBe(true);
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+  });
+
+  it("returns disambiguation candidates without deleting", async () => {
+    memory.getFacts = vi.fn().mockResolvedValue([
+      fact("f-bed", "User prefers the bedroom at 20 degrees"),
+      fact("f-bath", "User prefers the bathroom at 20 degrees"),
+    ]);
+    const r = (await handleToolCall(ha, "forget_memory", { query: "user prefers at 20 degrees" }, ctx("t1"))) as {
+      needs_disambiguation?: boolean; candidates?: string[];
+    };
+    expect(r.needs_disambiguation).toBe(true);
+    expect(r.candidates).toHaveLength(2);
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+  });
+
+  it("reports already_gone instead of targeting the replacement", async () => {
+    // The extractor's replace-on-update can delete the previewed fact before
+    // the user says yes; re-resolving must not land on the new value.
+    memory.getFacts = vi.fn().mockResolvedValue([fact("f-old", "User's name is Alex")]);
+    await handleToolCall(ha, "forget_memory", { query: "User's name is Alex" }, ctx("t1"));
+    memory.getFacts = vi.fn().mockResolvedValue([fact("f-new", "User's name is HAL 9000")]);
+    const confirm = (await handleToolCall(ha, "forget_memory", { query: "User's name is Alex" }, ctx("t2"))) as {
+      already_gone?: boolean; confirmation_required?: boolean;
+    };
+    expect(confirm.already_gone).toBe(true);
+    expect(confirm.confirmation_required).toBeUndefined();
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+  });
+
+  it("deletes every id of a duplicate-content group", async () => {
+    memory.getFacts = vi.fn().mockResolvedValue([fact("f-1", CANARY), fact("f-2", CANARY)]);
+    await handleToolCall(ha, "forget_memory", { query: CANARY }, ctx("t1"));
+    await handleToolCall(ha, "forget_memory", { query: CANARY }, ctx("t2"));
+    expect(memory.deleteFact).toHaveBeenCalledWith("user-1", "f-1");
+    expect(memory.deleteFact).toHaveBeenCalledWith("user-1", "f-2");
+  });
+});
+
+describe("handleToolCall forget_memory, two people in one conversation", () => {
+  const ha = {} as unknown as HomeAssistantClient;
+  const NAME = "User's dog is called Fido";
+  const memory = {
+    getFacts: vi.fn(),
+    deleteFact: vi.fn().mockResolvedValue(true),
+  } as unknown as IMemoryStore;
+  const forget = (userId: string, turnId: string) =>
+    handleToolCall(ha, "forget_memory", { query: NAME }, { conversationId: "shared", turnId: nextTurn(turnId), userId, memory });
+  const stored = (userId: string) => ({
+    id: `f-${userId}`, userId, content: NAME, category: "identity" as const, confidence: 1,
+    createdAt: new Date(0), lastUsed: new Date(0), useCount: 0,
+  });
+
+  beforeEach(() => {
+    clearConversation("shared");
+    vi.mocked(memory.getFacts).mockImplementation(async (userId) => [stored(userId)]);
+    vi.mocked(memory.deleteFact).mockClear();
+  });
+
+  it("asks each person, whatever the other one was asked", async () => {
+    expect(await forget("anna", "t1")).toMatchObject({ confirmation_required: true });
+    expect(await forget("ben", "t2")).toMatchObject({ confirmation_required: true });
+    expect(memory.deleteFact).not.toHaveBeenCalled();
+
+    expect(await forget("anna", "t3")).toMatchObject({ success: true });
+    expect(memory.deleteFact).toHaveBeenCalledExactlyOnceWith("anna", "f-anna");
+  });
+
+  it("does not tell one person that what the other previewed is gone", async () => {
+    await forget("anna", "t1");
+    vi.mocked(memory.getFacts).mockResolvedValue([]);
+    expect(await forget("ben", "t2")).toMatchObject({ no_match: true });
+    expect(await forget("anna", "t3")).toMatchObject({ already_gone: true });
+  });
+
+  it("keeps what is to be forgotten out of the log", async () => {
+    const logged = captureConsole();
+    await forget("anna", "t1");
+    await forget("anna", "t2");
+    expect(logged()).toContain("[tool] forget_memory called with");
+    expect(logged()).not.toContain("Fido");
+  });
+
+  it("does not repeat a failed deletion in the same turn", async () => {
+    await forget("anna", "t1");
+    vi.mocked(memory.deleteFact).mockResolvedValueOnce(false);
+    await forget("anna", "t2");
+    expect(await forget("anna", "t2")).toMatchObject({ confirmation_required: true });
+  });
+
+  it("lets a failed deletion be repeated without asking again", async () => {
+    await forget("anna", "t1");
+    vi.mocked(memory.deleteFact).mockResolvedValueOnce(false);
+    expect(await forget("anna", "t2")).toHaveProperty("error");
+    await forget("anna", "t2"); // The model's own retry.
+    previousTurn = ""; // The model said nothing after the failure.
+    const older = { conversationId: "shared", turnId: "t0", arrived: 0, userId: "anna", memory };
+    expect(await handleToolCall(ha, "forget_memory", { query: NAME }, older)).toMatchObject({ confirmation_required: true });
+    expect(await forget("anna", "t3")).toMatchObject({ success: true });
+  });
+});
+
+describe("forgetting after a failed deletion", () => {
+  const ha = {} as unknown as HomeAssistantClient;
+  const stored = (id: string, content: string) => ({
+    id, userId: "anna", content, category: "identity" as const, confidence: 1,
+    createdAt: new Date(0), lastUsed: new Date(0), useCount: 0,
+  });
+
+  it("promises nothing about the next time when a deletion fails", async () => {
+    clearConversation("failed");
+    const memory = {
+      getFacts: vi.fn().mockResolvedValue([stored("f-1", "My dog is called Fido")]),
+      deleteFact: vi.fn().mockResolvedValue(false),
+    } as unknown as IMemoryStore;
+    const message = "Forget the name of my dog";
+    const ask = (turnId: string, said: string) =>
+      handleToolCall(ha, "forget_memory", { query: "My dog is called Fido" }, { conversationId: "failed", turnId: nextTurn(turnId), userId: "anna", memory, message: said });
+    await ask("t1", message);
+    expect(await ask("t2", "yes")).toMatchObject({ error: expect.stringContaining("may have to confirm once more") });
+    expect(await ask("t3", message)).toMatchObject({ confirmation_required: true });
+  });
+});
+
+describe("a tool call with a code", () => {
+  it("keeps it out of the log, also when Home Assistant repeats it", async () => {
+    const refusing = {
+      callServiceAsAssistant: vi.fn().mockRejectedValue(new Error("HA API error 400: Invalid code 4711")),
+    } as unknown as HomeAssistantClient;
+    const logged = captureConsole();
+    await handleToolCall(refusing, "call_service", { domain: "lock", service: "unlock", data: { code: "4711" } });
+    expect(logged()).toContain("failed in");
+    expect(logged()).toContain("HA API error 400");
+    expect(logged()).not.toContain("4711");
+  });
+});
+
+describe("extractAndStoreFacts forget filtering", () => {
+  let memory: IMemoryStore;
+  const extracted = (facts: ExtractedFact[]) =>
+    ({ extract: vi.fn().mockResolvedValue(facts) }) as unknown as IFactExtractor;
+
+  beforeEach(() => {
+    memory = {
+      getFacts: vi.fn().mockResolvedValue([]),
+      addFacts: vi.fn().mockResolvedValue(["new-1"]),
+      deleteFact: vi.fn().mockResolvedValue(true),
+    } as unknown as IMemoryStore;
+  });
+
+  afterEach(() => vi.clearAllMocks());
+
+  it("stores everything when no forget happened in the turn", async () => {
+    const n = await extractAndStoreFacts(
+      memory,
+      extracted([{ content: "User's name is HAL 9000", category: "identity", confidence: 1 }]),
+      "user-1", "call me HAL 9000", "Got it"
+    );
+    expect(n).toBe(1);
+  });
+
+  it("drops a restatement of the forgotten memory but keeps the replacement", async () => {
+    const n = await extractAndStoreFacts(
+      memory,
+      extracted([
+        { content: "User's test canary word is honeybee", category: "preference", confidence: 1 },
+        { content: "The user's canary word is bumblebee", category: "preference", confidence: 1 },
+      ]),
+      "user-1",
+      "forget that my canary word is bumblebee — it's honeybee now",
+      "Forgotten.",
+      ["User's test canary word is bumblebee"]
+    );
+    expect(n).toBe(1);
+    const stored = (memory.addFacts as ReturnType<typeof vi.fn>).mock.calls[0][1];
+    expect(stored[0].content).toContain("honeybee");
+  });
+
+  it("logs how many facts it learned, not what they say", async () => {
+    const logged = captureConsole();
+    const learn = (contents: string[]) =>
+      extractAndStoreFacts(
+        memory,
+        extracted(contents.map((content) => ({ content, category: "identity" as const, confidence: 1 }))),
+        "user-1", "x", "y", ["User's dog is called Fido"]
+      );
+    await learn(["The user's dog is called Fido", "User's cat is called Tom", "Tom is now asleep"]);
+    expect(logged()).toContain("Stored 1 new facts");
+    expect(logged()).toContain("[filter]");
+    expect(logged()).toContain("dropped");
+    expect(logged()).not.toMatch(/Fido|Tom/);
+  });
+
+  it("keeps an unrelated fact learned in the same turn", async () => {
+    const n = await extractAndStoreFacts(
+      memory,
+      extracted([{ content: "User prefers the bedroom at 20 degrees", category: "preference", confidence: 1 }]),
+      "user-1", "forget my canary word; also I like the bedroom at 20", "Done.",
+      ["User's test canary word is bumblebee"]
+    );
+    expect(n).toBe(1);
   });
 });
